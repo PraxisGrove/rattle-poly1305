@@ -1,0 +1,214 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-poly1305`: Standalone Pure-Rattle RFC 8439 `Poly1305` One-Time Authenticator.
+//!
+//! Zero external dependencies, zero `unsafe`:
+//! - Radix-$2^{26}$ 130-bit arithmetic modulo prime $2^{130} - 5$
+//! - RFC 8439 §2.5 `r`-clamping, streaming `Poly1305State`, one-shot `poly1305_mac`,
+//!   and constant-time `poly1305_verify`
+//! - Verified against official RFC 8439 Section 2.5.2 test vector.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+const M26: u64 = (1u64 << 26) - 1;
+
+/// Incremental RFC 8439 Poly1305 MAC state.
+#[derive(Clone, Debug)]
+pub struct Poly1305State {
+    r: [u64; 5],
+    s: u128,
+    h: [u64; 5],
+    buf: [u8; 16],
+    buf_len: usize,
+}
+
+impl Poly1305State {
+    pub fn new(key: &[u8; 32]) -> Poly1305State {
+        let mut r_bytes = [0u8; 16];
+        r_bytes.copy_from_slice(&key[..16]);
+        // RFC 8439 §2.5 clamp
+        r_bytes[3] &= 15;
+        r_bytes[7] &= 15;
+        r_bytes[11] &= 15;
+        r_bytes[15] &= 15;
+        r_bytes[4] &= 252;
+        r_bytes[8] &= 252;
+        r_bytes[12] &= 252;
+
+        let r_u128 = u128::from_le_bytes(r_bytes);
+        let r = [
+            (r_u128 & (M26 as u128)) as u64,
+            ((r_u128 >> 26) & (M26 as u128)) as u64,
+            ((r_u128 >> 52) & (M26 as u128)) as u64,
+            ((r_u128 >> 78) & (M26 as u128)) as u64,
+            ((r_u128 >> 104) & (M26 as u128)) as u64,
+        ];
+        let mut s_bytes = [0u8; 16];
+        s_bytes.copy_from_slice(&key[16..32]);
+        Poly1305State {
+            r,
+            s: u128::from_le_bytes(s_bytes),
+            h: [0u64; 5],
+            buf: [0u8; 16],
+            buf_len: 0,
+        }
+    }
+
+    fn process_block(&mut self, block: &[u8], full: bool) {
+        let mut padded = [0u8; 17];
+        padded[..block.len()].copy_from_slice(block);
+        padded[block.len()] = 1; // high bit 2^(8*len)
+        let lo = u128::from_le_bytes([
+            padded[0], padded[1], padded[2], padded[3],
+            padded[4], padded[5], padded[6], padded[7],
+            padded[8], padded[9], padded[10], padded[11],
+            padded[12], padded[13], padded[14], padded[15],
+        ]);
+        let hi_bit = if full { 1u64 << 24 } else { (padded[16] as u64) << 24 };
+
+        self.h[0] += (lo & (M26 as u128)) as u64;
+        self.h[1] += ((lo >> 26) & (M26 as u128)) as u64;
+        self.h[2] += ((lo >> 52) & (M26 as u128)) as u64;
+        self.h[3] += ((lo >> 78) & (M26 as u128)) as u64;
+        self.h[4] += ((lo >> 104) as u64) | hi_bit;
+
+        let mut d = [0u128; 5];
+        for i in 0..5 {
+            for j in 0..5 {
+                let prod = (self.h[i] as u128) * (self.r[j] as u128);
+                if i + j < 5 {
+                    d[i + j] += prod;
+                } else {
+                    d[i + j - 5] += prod * 5;
+                }
+            }
+        }
+        let mut c = d[0] >> 26; self.h[0] = (d[0] & (M26 as u128)) as u64;
+        d[1] += c; c = d[1] >> 26; self.h[1] = (d[1] & (M26 as u128)) as u64;
+        d[2] += c; c = d[2] >> 26; self.h[2] = (d[2] & (M26 as u128)) as u64;
+        d[3] += c; c = d[3] >> 26; self.h[3] = (d[3] & (M26 as u128)) as u64;
+        d[4] += c; c = d[4] >> 26; self.h[4] = (d[4] & (M26 as u128)) as u64;
+        let h0 = (self.h[0] as u128) + c * 5;
+        self.h[0] = (h0 & (M26 as u128)) as u64;
+        self.h[1] += (h0 >> 26) as u64;
+    }
+
+    pub fn update(&mut self, mut data: &[u8]) {
+        if self.buf_len > 0 {
+            let need = 16 - self.buf_len;
+            let take = need.min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 16 {
+                let blk = self.buf;
+                self.buf_len = 0;
+                self.process_block(&blk, true);
+            }
+        }
+        while data.len() >= 16 {
+            self.process_block(&data[..16], true);
+            data = &data[16..];
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
+    }
+
+    pub fn finalize(mut self) -> [u8; 16] {
+        if self.buf_len > 0 {
+            let mut blk = [0u8; 16];
+            let n = self.buf_len;
+            blk[..n].copy_from_slice(&self.buf[..n]);
+            self.process_block(&blk[..n], false);
+        }
+        // Full carry propagation
+        let mut h = self.h;
+        let mut c = h[1] >> 26; h[1] &= M26;
+        h[2] += c; c = h[2] >> 26; h[2] &= M26;
+        h[3] += c; c = h[3] >> 26; h[3] &= M26;
+        h[4] += c; c = h[4] >> 26; h[4] &= M26;
+        h[0] += c * 5; c = h[0] >> 26; h[0] &= M26;
+        h[1] += c;
+
+        // Constant-time conditional subtraction of 2^130 - 5 via (h + 5 >= 2^130)
+        let mut g = [h[0] + 5, h[1], h[2], h[3], h[4]];
+        let gc0 = g[0] >> 26; g[0] &= M26; g[1] += gc0;
+        let gc1 = g[1] >> 26; g[1] &= M26; g[2] += gc1;
+        let gc2 = g[2] >> 26; g[2] &= M26; g[3] += gc2;
+        let gc3 = g[3] >> 26; g[3] &= M26; g[4] += gc3;
+        let carry = g[4] >> 26; // 1 iff h >= 2^130 - 5
+        g[4] &= M26;
+        let mask = 0u64.wrapping_sub(carry);
+        for i in 0..5 {
+            h[i] = (h[i] & !mask) | (g[i] & mask);
+        }
+
+        let acc_lo: u128 = (h[0] as u128)
+            | ((h[1] as u128) << 26)
+            | ((h[2] as u128) << 52)
+            | ((h[3] as u128) << 78)
+            | ((h[4] as u128) << 104);
+        acc_lo.wrapping_add(self.s).to_le_bytes()
+    }
+}
+
+/// Computes RFC 8439 16-byte Poly1305 MAC over `msg` with 32-byte one-time `key`.
+pub fn poly1305_mac(key: &[u8; 32], msg: &[u8]) -> [u8; 16] {
+    let mut st = Poly1305State::new(key);
+    st.update(msg);
+    st.finalize()
+}
+
+/// Constant-time verification of a 16-byte Poly1305 tag.
+pub fn poly1305_verify(key: &[u8; 32], msg: &[u8], tag: &[u8; 16]) -> bool {
+    let expected = poly1305_mac(key, msg);
+    let mut diff = 0u8;
+    for i in 0..16 {
+        diff |= expected[i] ^ tag[i];
+    }
+    diff == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::vec::Vec;
+
+    fn hex_decode(s: &str) -> Vec<u8> {
+        let b = s.as_bytes();
+        let mut out = Vec::with_capacity(b.len() / 2);
+        for i in (0..b.len()).step_by(2) {
+            let hi = (b[i] as char).to_digit(16).unwrap() as u8;
+            let lo = (b[i + 1] as char).to_digit(16).unwrap() as u8;
+            out.push((hi << 4) | lo);
+        }
+        out
+    }
+
+    #[test]
+    fn rfc8439_section_2_5_2_test_vector_and_streaming() {
+        let key: [u8; 32] = hex_decode(
+            "85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b"
+        ).try_into().unwrap();
+        let msg = b"Cryptographic Forum Research Group";
+        let expected: [u8; 16] = hex_decode("a8061dc1305136c6c22b8baf0c0127a9").try_into().unwrap();
+
+        let tag = poly1305_mac(&key, msg);
+        assert_eq!(tag, expected);
+        assert!(poly1305_verify(&key, msg, &expected));
+
+        // Incremental streaming across odd chunk boundaries
+        let mut st = Poly1305State::new(&key);
+        st.update(&msg[..7]);
+        st.update(&msg[7..23]);
+        st.update(&msg[23..]);
+        assert_eq!(st.finalize(), expected);
+
+        let mut bad = expected;
+        bad[0] ^= 1;
+        assert!(!poly1305_verify(&key, msg, &bad));
+    }
+}

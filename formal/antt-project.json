@@ -1,0 +1,6 @@
+{
+  "name": "rattle_poly1305_formal",
+  "mounts": {
+    "std": "../.antt-std"
+  }
+}
